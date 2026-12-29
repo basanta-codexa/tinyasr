@@ -2426,6 +2426,7 @@ impl Model {
 
     /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
     pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
+        let beam = crate::cap_beam(beam); // every entry point (Rust, file, live session, C API) funnels through here
         let search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
@@ -2762,5 +2763,21 @@ mod tests {
         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
         assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    /// An absurd beam width (e.g. u32::MAX straight from a C caller) must be clamped in
+    /// `search` instead of reaching the per-beam `Vec::with_capacity` preallocations and
+    /// aborting the process (the model file in $TINYASR_MODEL, else `models/en-ru-uk.tzf`
+    /// next to the crate; skipped without one, like the tinylid parallel test).
+    #[cfg(feature = "std")]
+    #[test]
+    fn huge_beam_does_not_abort() {
+        let path = std::env::var("TINYASR_MODEL")
+            .unwrap_or_else(|_| String::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models/en-ru-uk.tzf")));
+        let Ok(m) = Model::from_file(std::path::Path::new(&path)) else { return };
+        // One encoder frame is enough: beam search preallocates its per-beam buffers before
+        // decoding it (a full second of audio at the clamped width is needlessly slow in debug).
+        let d = m.zap.as_ref().map_or_else(|| m.stacks.iter().map(|s| s.dim).max().unwrap_or(0), |z| z.enc_dim);
+        let _ = m.search(&vec![0.0; d], 1, 0, u32::MAX as usize, true, None);
     }
 }

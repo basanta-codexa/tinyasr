@@ -78,6 +78,16 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
+/// Largest beam width actually used. Bigger requests are clamped to this before beam search, so an
+/// absurd width (e.g. `u32::MAX` passed straight through the C API) cannot turn the per-beam buffer
+/// preallocations into a multi-gigabyte allocation that aborts the host process.
+pub const MAX_BEAM: usize = 256;
+
+/// Clamp a requested beam width to [`MAX_BEAM`] (0 stays 0; mapping 0 to the default is the callers' job).
+pub(crate) fn cap_beam(beam: usize) -> usize {
+    beam.min(MAX_BEAM)
+}
+
 /// Version of the library (its API and the model files it reads: 10 recognizes in exactly one language,
 /// given to [`Session::new`] / [`Transcription::new`]; 9 added Zapformer `arch=1` + 2-layer causal gated
 /// Conv1d `dec_conv2_k` decoder support on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting,
@@ -275,7 +285,7 @@ impl Default for Options {
 
 #[cfg(test)]
 mod tests {
-    use super::one_lang;
+    use super::{DEFAULT_BEAM, MAX_BEAM, cap_beam, one_lang};
 
     #[test]
     fn exactly_one_language() {
@@ -295,6 +305,15 @@ mod tests {
         assert!(one_lang(&["fa"], "").is_err());
         assert!(one_lang(&["fa"], "en").is_err());
         assert!(one_lang(&["fa"], "fa,en").is_err());
+    }
+
+    #[test]
+    fn beam_width_is_capped() {
+        assert_eq!(cap_beam(0), 0);
+        assert_eq!(cap_beam(DEFAULT_BEAM), DEFAULT_BEAM);
+        assert_eq!(cap_beam(MAX_BEAM), MAX_BEAM);
+        assert_eq!(cap_beam(u32::MAX as usize), MAX_BEAM);
+        assert_eq!(cap_beam(usize::MAX), MAX_BEAM);
     }
 
     #[test]
