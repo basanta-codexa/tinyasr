@@ -661,7 +661,8 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 }
 
 /// Split a slice of `Word` into individual sentence slices (ending at sentence-terminal punctuation).
-/// Never splits before a word starting with a lowercase letter (e.g., after abbreviations like "т.е." or "e.g.").
+/// Never splits before a word starting with a lowercase letter (e.g., after abbreviations like "т.е." or "e.g."),
+/// nor after an abbreviation/initial even when the next word is capitalized ("Mr. Smith", "J. R. R. Tolkien").
 fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
     let words: Vec<Word> = ws.into_iter().filter(|w| w.text != "\n" && w.text != "\n\n").collect();
     let mut out = Vec::new();
@@ -670,7 +671,7 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
         let ends = is_sent_end(&words[i].text);
         let next_lower = words.get(i + 1).is_some_and(|nw| starts_lowercase(&nw.text));
         cur.push(words[i].clone());
-        if ends && !next_lower {
+        if ends && !next_lower && !abbrev_end(&words[i].text) {
             out.push(core::mem::take(&mut cur));
         }
     }
@@ -683,6 +684,34 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
 #[inline]
 fn starts_lowercase(s: &str) -> bool {
     s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase())
+}
+
+/// True when a word ending in `.` is an abbreviation or initial the sentence continues after, even
+/// when the next word is capitalized: "Mr. Smith", "J. R. R. Tolkien", "e.g. Paris", "p.m. Smith left".
+/// (Lowercase continuations are already kept whole by `starts_lowercase` at the split sites.)
+/// Accepted tradeoff, as in every sentence tokenizer: a genuine sentence ending in an initial/title
+/// merges with the next one — here that only shifts tinypar's context, never the output text.
+fn abbrev_end(s: &str) -> bool {
+    let t = s.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '»' | '”' | ')' | ']'));
+    let Some(t) = t.strip_suffix('.') else { return false };
+    let t = t.trim_start_matches(|c: char| matches!(c, '"' | '\'' | '«' | '“' | '(' | '['));
+    // initial: "J."
+    if t.chars().count() == 1 && t.chars().next().is_some_and(char::is_alphabetic) {
+        return true;
+    }
+    // dotted abbreviation with short letter-only parts: "e.g.", "т.е.", "U.S.A."
+    // (a domain like "example.com." has a long part and stays a sentence end)
+    if t.contains('.')
+        && t.split('.').all(|p| (1..=2).contains(&p.chars().count()) && p.chars().all(char::is_alphabetic))
+    {
+        return true;
+    }
+    // common titles whose sentence continues with a capitalized name
+    let lower: String = t.chars().flat_map(char::to_lowercase).collect();
+    matches!(
+        lower.as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "st" | "vs" | "etc" | "sig" | "ing" | "hr"
+    )
 }
 
 #[inline]
@@ -719,6 +748,9 @@ pub(crate) struct ParaState {
     para_chars: usize,
     total_chars: usize,
     prev_ended: bool,
+    /// The previous sentence ended in an abbreviation/initial ("Mr."), so this one continues it
+    /// even when it starts capitalized — the cross-piece twin of the guard in `split_into_sentences`.
+    prev_abbrev: bool,
 }
 
 impl ParaState {
@@ -729,6 +761,7 @@ impl ParaState {
             para_chars: 0,
             total_chars: 0,
             prev_ended: true,
+            prev_abbrev: false,
         }
     }
 
@@ -756,6 +789,7 @@ impl ParaState {
                 continue;
             }
             let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
+            let abbrev_here = sp.last().is_some_and(|w| abbrev_end(&w.text));
             let start = sp[0].start;
             let sent_chars = sent_text.chars().count();
             self.total_chars += sent_chars;
@@ -765,14 +799,16 @@ impl ParaState {
                 self.para_sents = 1;
                 self.para_chars = sent_chars;
                 self.prev_ended = ends_here;
+                self.prev_abbrev = abbrev_here;
                 out.extend(sp);
                 continue;
             }
 
             // Never break mid-sentence: if the previous piece did not end with sentence-terminal
-            // punctuation (e.g. cut at 20s cap/hesitation) or this fragment starts lowercase,
+            // punctuation (e.g. cut at 20s cap/hesitation), this fragment starts lowercase, or the
+            // previous sentence ended in an abbreviation/initial ("Mr." | "Smith..."),
             // merge it onto the previous sentence in history and emit with no break.
-            if !self.prev_ended || starts_lowercase(&sent_text) {
+            if !self.prev_ended || self.prev_abbrev || starts_lowercase(&sent_text) {
                 if let Some(last) = self.hist_sents.last_mut() {
                     if !sp[0].join && !last.is_empty() {
                         last.push(' ');
@@ -781,6 +817,7 @@ impl ParaState {
                 }
                 self.para_chars += sent_chars;
                 self.prev_ended = ends_here;
+                self.prev_abbrev = abbrev_here;
                 out.extend(sp);
                 continue;
             }
@@ -791,6 +828,7 @@ impl ParaState {
             let cur_idx = self.hist_sents.len();
             self.hist_sents.push(sent_text);
             self.prev_ended = ends_here;
+            self.prev_abbrev = abbrev_here;
 
             if self.total_chars < MIN_PARA_CHARS {
                 self.para_sents += 1;
@@ -858,7 +896,8 @@ impl ParaState {
     /// model): if not, it reads no lookahead, and the piece comes out the same before the pieces after it are decoded
     /// (a recording's first ~300 characters, sentences going on from the piece before).
     pub(crate) fn reads_lookahead(&self, ws: &[Word]) -> bool {
-        let (mut first, mut prev_ended, mut total) = (self.hist_sents.is_empty(), self.prev_ended, self.total_chars);
+        let (mut first, mut prev_ended, mut prev_abbrev, mut total) =
+            (self.hist_sents.is_empty(), self.prev_ended, self.prev_abbrev, self.total_chars);
         for sp in split_into_sentences(ws.to_vec()) {
             let text = join_words(&sp);
             if text.is_empty() {
@@ -866,9 +905,10 @@ impl ParaState {
             }
             let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
             total += text.chars().count();
-            let merged = !first && (!prev_ended || starts_lowercase(&text));
+            let merged = !first && (!prev_ended || prev_abbrev || starts_lowercase(&text));
             first = false;
             prev_ended = ends_here;
+            prev_abbrev = sp.last().is_some_and(|w| abbrev_end(&w.text));
             if merged || total < MIN_PARA_CHARS {
                 continue;
             }
@@ -1097,5 +1137,47 @@ mod tests {
         assert!(!is_sent_end("ну…"));
         let s = split_into_sentences(mk("Мы используем т.е. обычную модель. Затем переходим дальше."));
         assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn abbreviations_do_not_split_sentences() {
+        // Titlecase continuations after an abbreviation/initial must not split either
+        // (previously only lowercase continuations were protected, so "Mr." / "J." became
+        // sentences of their own and a paragraph break could land before "Smith" / "R.").
+        let mk = |s: &str| -> Vec<Word> {
+            s.split_whitespace()
+                .map(|w| Word { text: String::from(w), start: 0.0, end: 0.1, join: false })
+                .collect()
+        };
+        let joined = |s: &[Vec<Word>]| -> Vec<String> {
+            s.iter()
+                .map(|p| p.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        assert_eq!(
+            joined(&split_into_sentences(mk("Mr. Smith went home. He rested."))),
+            ["Mr. Smith went home.", "He rested."]
+        );
+        assert_eq!(
+            joined(&split_into_sentences(mk("J. R. R. Tolkien wrote books. He rested."))),
+            ["J. R. R. Tolkien wrote books.", "He rested."]
+        );
+        assert_eq!(
+            joined(&split_into_sentences(mk("The route visits e.g. Paris first. Then home."))),
+            ["The route visits e.g. Paris first.", "Then home."]
+        );
+        assert_eq!(
+            joined(&split_into_sentences(mk("Мы используем т.е. Обычную модель. Затем переходим дальше."))),
+            ["Мы используем т.е. Обычную модель.", "Затем переходим дальше."]
+        );
+        // A real boundary after a plain word still splits, and a long dotted part (domain) is no abbreviation.
+        assert_eq!(
+            joined(&split_into_sentences(mk("He went home. Smith stayed here."))),
+            ["He went home.", "Smith stayed here."]
+        );
+        assert_eq!(
+            joined(&split_into_sentences(mk("Go to example.com. Smith left."))),
+            ["Go to example.com.", "Smith left."]
+        );
     }
 }
